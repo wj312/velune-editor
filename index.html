@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="ko"><head><base href="/velune-editor/">
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>VELUNE · 사진 편집실</title>
+<style>body{background:#111214;color:#ffbd9c;font:16px sans-serif;display:grid;place-items:center;height:100vh;margin:0}</style>
+<script src="ort.wasm.min.js"></script>
+<script>
+async function velunePhoto(mode,bytes){
+ if(location.hostname!=='127.0.0.1'||!['raw','eyes'].includes(mode))return new Uint8Array();
+ const res=await fetch('/'+mode,{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:bytes,redirect:'error',cache:'no-store'});
+ return res.ok?new Uint8Array(await res.arrayBuffer()):new Uint8Array();
+}
+async function veluneGenerate(input){
+ if(location.hostname!=='127.0.0.1')return '{"error":"launcher"}';
+ const response=await fetch('/generate',{method:'POST',headers:{'Content-Type':'application/json'},body:input,redirect:'error',cache:'no-store'});
+ return response.ok?response.text():'{"error":"launcher"}';
+}
+function confirmExit(e){e.preventDefault();e.returnValue='';}
+function veluneDirty(dirty){
+ if(dirty)window.addEventListener('beforeunload',confirmExit);
+ else window.removeEventListener('beforeunload',confirmExit);
+}
+let model;
+let renderer, active, pending, previousLayers=[];
+function renderNext(job){
+  active=job;
+  if(!renderer){
+    renderer=new Worker('export.js');
+    renderer.onmessage=({data})=>{
+      const done=active;
+      active=null;
+      if(typeof data==='string'){previousLayers=[];done.reject(Error(data))}
+      else done.resolve(data);
+      if(pending){const next=pending;pending=null;renderNext(next)}
+    };
+    renderer.onerror=e=>{
+      renderer.terminate(); renderer=null;previousLayers=[];
+      active.reject(Error(e.message));active=null;
+      if(pending){pending.reject(Error(e.message));pending=null}
+    };
+  }
+  const {pixels,width,height,settings,layers,overlay}=job;
+  const changed=layers.length!==previousLayers.length || layers.some((l,i)=>l!==previousLayers[i]);
+  previousLayers=layers;
+  renderer.postMessage({pixels,width,height,settings,layers:changed?layers:null,format:overlay?'maskPreview':'preview'});
+}
+function gyeolPreview(pixels,width,height,settings,layers,overlay){
+  return new Promise((resolve,reject)=>{
+    const job={pixels,width,height,settings,layers,overlay,resolve,reject};
+    if(!active) return renderNext(job);
+    if(pending) pending.resolve(new Uint8Array(0));
+    pending=job;
+  });
+}
+function gyeolExport(pixels,width,height,settings,format,quality,size){
+ return new Promise((resolve,reject)=>{
+  const worker=new Worker('export.js');
+  worker.onerror=e=>{worker.terminate();reject(Error(e.message))};
+  worker.onmessage=({data})=>{worker.terminate();typeof data==="string"?reject(Error(data)):resolve(data)};
+  worker.postMessage({pixels,width,height,settings,format,quality,size});
+ });
+}
+async function veluneMatte(pixels,w,h,x,y,person){
+ if(location.hostname!=='127.0.0.1')return new Uint8Array();
+ const controller=new AbortController();
+ const timer=setTimeout(()=>controller.abort(),40000);
+ try{
+   const response=await fetch('/matte',{method:'POST',redirect:'error',signal:controller.signal,
+     headers:{'Content-Type':'application/octet-stream','X-Velune-Width':String(w),
+       'X-Velune-Height':String(h),'X-Velune-X':String(x),'X-Velune-Y':String(y),
+       'X-Velune-Mode':person?'person':'all'},body:pixels});
+   if(response.status!==200)return new Uint8Array();
+   return new Uint8Array(await response.arrayBuffer());
+ }finally{clearTimeout(timer)}
+}
+function velunePortrait(input,width,height){
+ return new Promise((resolve,reject)=>{
+   const worker=new Worker('scene.js');
+   const finish=(callback,value)=>{clearTimeout(timer);worker.terminate();callback(value)};
+   const timer=setTimeout(()=>finish(reject,Error('Portrait timeout')),60000);
+   worker.onerror=e=>finish(reject,Error(e.message));
+   worker.onmessage=({data})=>typeof data==='string'?finish(reject,Error(data)):finish(resolve,data);
+   worker.postMessage({input,width,height,face:'portrait'},[input.buffer]);
+ });
+}
+function gyeolDepth(input){return infer(input,"depth")}
+function gyeolFaces(input){return infer(input,true)}
+function gyeolScene(input){return infer(input,false)}
+function infer(input,face){
+ return new Promise((resolve,reject)=>{
+  const w=new Worker("scene.js");
+  const finish=(cb,val)=>{clearTimeout(timer);w.terminate();cb(val)};
+  const timer=setTimeout(()=>finish(reject,Error('Inference timeout')),45000);
+  w.onerror=e=>finish(reject,Error(e.message||'Worker error'));
+  w.onmessage=({data})=>typeof data==="string"?finish(reject,Error(data)):finish(resolve,data);
+  w.postMessage({input,face});
+ });
+}
+async function gyeolSubject(input) {
+  let timer;
+  const timeout=new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Cutout timeout')),45000)});
+  try{
+    return await Promise.race([timeout,(async()=>{
+      ort.env.wasm.numThreads=1;
+      model ??= ort.InferenceSession.create('assets/u2netp.onnx',{executionProviders:['wasm']});
+      const session=await model.catch(error=>{model=null;throw error;});
+      const out=await session.run({[session.inputNames[0]]:new ort.Tensor('float32',input,[1,3,320,320])});
+      return out[session.outputNames[0]].data;
+    })()]);
+  }finally{clearTimeout(timer)}
+}
+</script></head><body>V E L U N E<script src="flutter_bootstrap.js" async></script></body></html>
